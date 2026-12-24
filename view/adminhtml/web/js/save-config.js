@@ -42,6 +42,17 @@ require(['jquery', 'mage/url', 'mage/translate'], function ($, urlBuilder, $t) {
     });
     
     window.addEventListener('message', function(event) {
+        const iframe = document.querySelector('#culqi-iframe-overlay iframe');
+        if (!iframe || !iframe.contentWindow ||
+            event.origin !== new URL(iframe.dataset.allowedOrigin).origin ||
+            event.source !== iframe.contentWindow) {
+            return;
+        }
+
+        if (!event.data || typeof event.data !== 'object') {
+            return;
+        }
+
         console.log('Message received:', event.data);
         
         if (event.data.action === 'saveConfig') {
