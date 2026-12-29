@@ -156,11 +156,7 @@ class Data extends AbstractHelper
     
             $encrypted = '';
             $result = openssl_public_encrypt($jsonData, $encrypted, $publicKey, OPENSSL_PKCS1_OAEP_PADDING);
-            
-            if (PHP_VERSION_ID < 80000) {
-                openssl_free_key($publicKey);
-            }
-    
+
             if ($result === false) {
                 throw new \Exception("Encryption failed: " . openssl_error_string());
             }
@@ -336,10 +332,6 @@ class Data extends AbstractHelper
 
             $decrypted = '';
             $result = openssl_private_decrypt($encryptedData, $decrypted, $privateKey, OPENSSL_PKCS1_OAEP_PADDING);
-            
-            if (PHP_VERSION_ID < 80000) {
-                openssl_free_key($privateKey);
-            }
 
             if ($result === false) {
                 throw new \Exception("Decryption failed: " . openssl_error_string());

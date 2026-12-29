@@ -6,8 +6,8 @@ Nuestro plugin integra por tí nuestro Checkout v4 y nuestra librería JS 3DS, c
 
 ## Requisitos ##
 
-- PHP 8.0+
-- Magento 2.4.0+
+- PHP 8.0+ (con extensiones `openssl`, `curl` y `json` habilitadas)
+- Magento 2.4.4+ (compatible con Magento 2.4.4 – 2.4.x sobre PHP 8.x)
 - [Credenciales de Culqi](https://www.culqi.com)
 
 
@@ -52,7 +52,7 @@ Si prefieres usar el código fuente en lugar de descargar un ZIP pre-compilado, 
 **Requisitos:**
 
 - [Composer](https://getcomposer.org/) instalado en tu computadora
-- PHP 8.0 o superior
+- PHP 8.0 o superior (con extensión `zip`)
 
 **Pasos:**
 
@@ -132,7 +132,7 @@ Contamos con las siguientes versiones:
         <img src="https://docs.culqi.com/images/plugins/magento.svg" alt="magento" /></br>
       </td>
       <td class = "px-3 py-4 font-bold text-sm">
-        2.4.0+
+        2.4.4+
       </td>
       <td class = "px-3 py-4 text-sm">
         <a href='https://github.com/culqi/culqi-magento/releases'>

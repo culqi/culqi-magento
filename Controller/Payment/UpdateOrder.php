@@ -359,7 +359,7 @@ class UpdateOrder extends Action implements CsrfAwareActionInterface
     }
 
     /**
-     * Map WooCommerce/custom status to Magento order states
+     * Map Culqi webhook status to Magento order states
      * 
      * @param string $status
      * @return array
