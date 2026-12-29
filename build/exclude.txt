@@ -1,12 +1,32 @@
-screenshots/
+# Build and distribution
+build/
+dist/
+
+# Version control
 .git
 .gitignore
+.github/
+
+# IDE and editor files
+.idea/
+.vscode/
+*.sublime-*
+
+# Composer lock and vendor (composer.json is kept for Magento 2)
+composer.lock
+vendor/
+
+# Documentation and repository assets
+docs/
+screenshots/
 AGENTS.md
 CHANGELOG
 LICENSE
 README.md
 VERSION
-composer.lock
-vendor
-dist
-build
+
+# Local / dev files
+.DS_Store
+.prettierrc
+.editorconfig
+.env

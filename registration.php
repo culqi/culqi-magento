@@ -2,7 +2,7 @@
 
 use Magento\Framework\Component\ComponentRegistrar;
 
-define( 'MPCULQI_PLUGIN_VERSION' , 'v4.0.0');
+define( 'MPCULQI_PLUGIN_VERSION' , 'v4.1.0');
 
 //By default, we assume that PHP is NOT running on windows.
 $isWindows = false;
@@ -23,8 +23,5 @@ define( 'PLATFORM' , 'magento' );
 define( 'CHECKOUT_VERSION', 'custom_checkout');
 define( 'CULQI_3DS', 'culqi_3ds');
 define( 'EXPIRATION_TIME' , 15 );
-
-define('USERNAME_WEBHOOK', bin2hex(random_bytes(5)));
-define('PASSWORD_WEBHOOK', bin2hex(random_bytes(10)));
 
 ComponentRegistrar::register(ComponentRegistrar::MODULE, 'Culqi_Pago', __DIR__);

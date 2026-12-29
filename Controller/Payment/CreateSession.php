@@ -6,8 +6,11 @@ use Magento\Framework\Serialize\Serializer\Json;
 use Magento\Framework\View\DesignInterface;
 use Magento\Framework\UrlInterface;
 use Culqi\Pago\Helper\Data;
+use Culqi\Pago\Model\Logger;
+use Magento\Framework\App\ObjectManager;
 use Magento\Framework\Controller\Result\JsonFactory;
 use Magento\Framework\App\ProductMetadataInterface;
+use Magento\Framework\Data\Form\FormKey\Validator as FormKeyValidator;
 
 class CreateSession extends \Magento\Framework\App\Action\Action
 {
@@ -16,6 +19,8 @@ class CreateSession extends \Magento\Framework\App\Action\Action
     protected $jsonSerializer;
     protected $_checkoutSession;
     protected $logger;
+    protected Logger $culqiLogger;
+    protected FormKeyValidator $formKeyValidator;
     protected $storeManager;
     protected $helper;
     protected $resultJsonFactory;
@@ -36,7 +41,8 @@ class CreateSession extends \Magento\Framework\App\Action\Action
         ProductMetadataInterface $productMetadata,
         JsonFactory $resultJsonFactory,
         DesignInterface $design,
-        UrlInterface $url
+        UrlInterface $url,
+        ?FormKeyValidator $formKeyValidator = null
     ) {
         parent::__construct($context);
         $this->curl = $curl;
@@ -44,6 +50,8 @@ class CreateSession extends \Magento\Framework\App\Action\Action
         $this->_checkoutSession = $checkoutSession;
         $this->jsonSerializer = $jsonSerializer;
         $this->logger = $logger;
+        $this->culqiLogger = $helper->getLogger();
+        $this->formKeyValidator = $formKeyValidator ?? ObjectManager::getInstance()->get(FormKeyValidator::class);
         $this->storeManager = $storeManager;
         $this->helper = $helper;
         $this->resultJsonFactory = $resultJsonFactory;
@@ -56,8 +64,32 @@ class CreateSession extends \Magento\Framework\App\Action\Action
     {
         $resultJson = $this->resultJsonFactory->create();
         try {
+            if (!$this->getRequest()->isPost() || !$this->formKeyValidator->validate($this->getRequest())) {
+                $this->culqiLogger->warning('CreateSession', 'Rejected request: invalid HTTP method or form key');
+                return $resultJson->setHttpResponseCode(403)->setData([
+                    'success' => false,
+                    'error' => 'Invalid request'
+                ]);
+            }
+
             $order = $this->_checkoutSession->getLastRealOrder();
+            if (!$order || !$order->getId() || !$order->getPayment() || $order->getPayment()->getMethod() !== 'culqi') {
+                $this->culqiLogger->warning('CreateSession', 'Rejected request: missing or non-Culqi order in session');
+                return $resultJson->setHttpResponseCode(403)->setData([
+                    'success' => false,
+                    'error' => 'Unable to create payment session'
+                ]);
+            }
             $amount = $order->getGrandTotal();
+            if ((float) $amount <= 0) {
+                $this->culqiLogger->warning('CreateSession', 'Rejected request: non-positive order amount', [
+                    'order_id' => $order->getIncrementId()
+                ]);
+                return $resultJson->setData([
+                    'success' => false,
+                    'error' => 'Unable to create payment session'
+                ]);
+            }
             $currency_code = $order->getOrderCurrencyCode();
             $billingAddress = $order->getBillingAddress();
             $shippingAddress = $order->getShippingAddress();
@@ -75,9 +107,27 @@ class CreateSession extends \Magento\Framework\App\Action\Action
             $email = $order->getCustomerEmail();
             $order_id = $order->getIncrementId();
             $env = $this->get_env();
+            if ($env !== 'test' && $env !== 'live') {
+                $this->culqiLogger->warning('CreateSession', 'Public key not configured or invalid', [
+                    'order_id' => $order_id
+                ]);
+                return $resultJson->setData([
+                    'success' => false,
+                    'error' => 'Unable to create payment session'
+                ]);
+            }
             $api_url = CULQI_API_URL . 'shopify/public/save-order';
             $activeMultiPay = $this->_checkoutSession->getActiveMultiPay();
             $token = $this->helper->generate_token(true);
+            if (empty($token)) {
+                $this->culqiLogger->error('CreateSession', 'Could not generate payment token', [
+                    'order_id' => $order_id
+                ]);
+                return $resultJson->setData([
+                    'success' => false,
+                    'error' => 'Unable to create payment session'
+                ]);
+            }
             $payment_methods = $this->helper->get_payment_methods();
 
             $billingAddress = $order->getBillingAddress();
@@ -110,7 +160,11 @@ class CreateSession extends \Magento\Framework\App\Action\Action
             $shippingTotal = number_format((float) $order->getShippingAmount(), 2, '.', '');
             $shippingTax = number_format((float) $order->getShippingTaxAmount(), 2, '.', '');
 
-            $userAgent = $_SERVER['HTTP_USER_AGENT'] ?? 'unknown';
+            $rawUserAgent = (string) ($_SERVER['HTTP_USER_AGENT'] ?? 'unknown');
+            $userAgent = substr(trim(str_replace(["\r", "\n"], '', $rawUserAgent)), 0, 255);
+            if ($userAgent === '') {
+                $userAgent = 'unknown';
+            }
             $remoteIp = $this->getRemoteIp();
             $phone = $billingPhone ?: $shippingPhone;
             $browser = $userAgent;
@@ -196,40 +250,68 @@ class CreateSession extends \Magento\Framework\App\Action\Action
             $jsonBody = $this->jsonSerializer->serialize($body);
 
             // Set options and make the request
+            $this->culqiLogger->info('CreateSession', 'Sending payment session request', [
+                'api_url' => $api_url,
+                'body' => $body
+            ]);
+
             $this->curl->setHeaders($headers);
             $this->curl->setTimeout(45);
+            $this->curl->setOption(CURLOPT_SSL_VERIFYPEER, true);
+            $this->curl->setOption(CURLOPT_SSL_VERIFYHOST, 2);
             $this->curl->post($api_url, $jsonBody);
-            $responseBody = $this->curl->getBody();
-            
-            $this->logger->info('API URL: ' . $api_url);
-            $this->logger->info('Request Body: ' . $jsonBody);
-            $this->logger->info('Response Body: ' . $responseBody);
-            
-            $result = $this->jsonSerializer->unserialize($responseBody);
+            $httpStatus = (int) $this->curl->getStatus();
+            $responseBody = (string) $this->curl->getBody();
 
-            if (isset($result['redirect_url'])) {
+            $decoded = json_decode($responseBody, true);
+            $isJson = json_last_error() === JSON_ERROR_NONE && is_array($decoded);
+            $result = $isJson ? $decoded : [];
+
+            $this->culqiLogger->info('CreateSession', 'Payment gateway response received', [
+                'status' => $httpStatus,
+                'response' => $result
+            ]);
+
+            if ($httpStatus >= 200 && $httpStatus < 300 && isset($result['redirect_url']) && $this->helper->isValidGatewayUrl($result['redirect_url'])) {
                 $redirectUrl = $result['redirect_url'];
                 if (strpos($redirectUrl, 'shop_name=') === false) {
-                    $redirectUrl .= '&shop_name=' . urlencode($store_name);
+                    $separator = strpos($redirectUrl, '?') === false ? '?' : '&';
+                    $redirectUrl .= $separator . 'shop_name=' . urlencode($store_name);
                 }
                 return $resultJson->setData([
                     'success' => true,
                     'redirect_url' => $redirectUrl,
-                    'payment_methods' => $payment_methods
+                    'payment_methods' => $payment_methods,
+                    'allowed_domains' => $this->helper->getAllowedGatewayDomains()
                 ]);
             } else {
-                $errorMessage = 'Payment error: Invalid response from payment gateway. Response: ' . $responseBody;
-                $this->logger->error($errorMessage);
+                $errorContext = [
+                    'order_id' => $order_id,
+                    'status' => $httpStatus,
+                ];
+                if ($isJson) {
+                    $errorContext['response'] = $result;
+                } else {
+                    $errorContext['response_length'] = strlen($responseBody);
+                    $errorContext['response_preview'] = substr(
+                        trim((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', $responseBody)),
+                        0,
+                        300
+                    );
+                }
+                $this->culqiLogger->warning('CreateSession', 'Invalid or untrusted response from payment gateway', $errorContext);
                 return $resultJson->setData([
                     'success' => false,
-                    'error' => $errorMessage
+                    'error' => 'Payment error: Invalid response from payment gateway.'
                 ]);
             }
         } catch (\Throwable $e) {
-            $this->logger->error('Payment session creation error: ' . $e->getMessage());
+            $this->culqiLogger->error('CreateSession', 'Payment session creation error', [
+                'error' => $e->getMessage()
+            ]);
             return $resultJson->setData([
                 'success' => false,
-                'error' => $e->getMessage()
+                'error' => 'Unable to create payment session'
             ]);
         }
     }
@@ -249,16 +331,14 @@ class CreateSession extends \Magento\Framework\App\Action\Action
         return false;
     }
 
-    private function getRemoteIp()
+    private function getRemoteIp(): string
     {
-        if (!empty($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-            $ip = explode(',', $_SERVER['HTTP_X_FORWARDED_FOR'])[0];
-        } elseif (!empty($_SERVER['HTTP_CLIENT_IP'])) {
-            $ip = $_SERVER['HTTP_CLIENT_IP'];
-        } else {
-            $ip = $_SERVER['REMOTE_ADDR'];
+        $remoteAddr = trim((string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+        if ($remoteAddr !== '' && filter_var($remoteAddr, FILTER_VALIDATE_IP)) {
+            return $remoteAddr;
         }
-        return trim($ip);
+
+        return 'unknown';
     }
 
     private function getThemeInfo()
@@ -278,6 +358,9 @@ class CreateSession extends \Magento\Framework\App\Action\Action
                 'url' => $themeName
             ];
         } catch (\Throwable $e) {
+            $this->culqiLogger->warning('CreateSession', 'Error getting theme info', [
+                'error' => $e->getMessage()
+            ]);
             return ['name' => '', 'version' => '', 'url' => ''];
         }
     }
@@ -302,7 +385,9 @@ class CreateSession extends \Magento\Framework\App\Action\Action
             }
             return $products;
         } catch (\Throwable $e) {
-            $this->logger->error('Error getting order products: ' . $e->getMessage());
+            $this->culqiLogger->error('CreateSession', 'Error getting order products', [
+                'error' => $e->getMessage()
+            ]);
             return null;
         }
     }
@@ -314,6 +399,9 @@ class CreateSession extends \Magento\Framework\App\Action\Action
             $orderId = $order->getIncrementId();
             return hash('sha256', $orderId . $customerId . time());
         } catch (\Throwable $e) {
+            $this->culqiLogger->warning('CreateSession', 'Error generating order key', [
+                'error' => $e->getMessage()
+            ]);
             return hash('sha256', $order->getIncrementId() . time());
         }
     }
