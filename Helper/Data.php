@@ -3,11 +3,105 @@
 namespace Culqi\Pago\Helper;
 
 use Magento\Framework\App\Helper\AbstractHelper;
+use Magento\Framework\App\Helper\Context;
 use Magento\Store\Model\ScopeInterface;
 use Magento\Framework\App\ObjectManager;
+use Culqi\Pago\Model\Logger;
 
 class Data extends AbstractHelper
 {
+    private Logger $culqiLogger;
+
+    public function __construct(
+        Context $context,
+        ?Logger $culqiLogger = null
+    ) {
+        parent::__construct($context);
+        $this->culqiLogger = $culqiLogger ?? new Logger($this->_logger);
+    }
+
+    public function getLogger(): Logger
+    {
+        return $this->culqiLogger;
+    }
+
+    /**
+     * Derive allowed Culqi gateway base domains from configured URL constants.
+     *
+     * @return string[]
+     */
+    public function getAllowedGatewayDomains(): array
+    {
+        $domains = [];
+        $configuredUrls = [];
+        if (defined('CULQI_API_URL')) {
+            $configuredUrls[] = CULQI_API_URL;
+        }
+        if (defined('CULQI_CONFIG_URL')) {
+            $configuredUrls[] = CULQI_CONFIG_URL;
+        }
+
+        foreach ($configuredUrls as $configuredUrl) {
+            $host = parse_url((string) $configuredUrl, PHP_URL_HOST);
+            if (!is_string($host) || $host === '') {
+                continue;
+            }
+            $host = strtolower($host);
+
+            if ($host === 'culqi.com' || str_ends_with($host, '.culqi.com')) {
+                $domains['culqi.com'] = 'culqi.com';
+            } elseif ($host === 'nonprodculqi.com' || str_ends_with($host, '.nonprodculqi.com')) {
+                $domains['nonprodculqi.com'] = 'nonprodculqi.com';
+            } else {
+                $domains[$host] = $host;
+            }
+        }
+
+        if (empty($domains)) {
+            $domains['culqi.com'] = 'culqi.com';
+        }
+
+        return array_values($domains);
+    }
+
+    /**
+     * Validate that a gateway/iframe URL uses HTTPS, has no credentials or control characters,
+     * and belongs to an allowed domain derived from plugin constants (without live DNS lookup).
+     *
+     * @param mixed $url
+     * @return bool
+     */
+    public function isValidGatewayUrl($url): bool
+    {
+        if (!is_string($url) || $url === '' || preg_match('/[\x00-\x1F\x7F]/', $url) === 1) {
+            return false;
+        }
+
+        if (!filter_var($url, FILTER_VALIDATE_URL)) {
+            return false;
+        }
+
+        $parts = parse_url($url);
+        if (
+            !is_array($parts) ||
+            empty($parts['scheme']) ||
+            strtolower((string) $parts['scheme']) !== 'https' ||
+            empty($parts['host']) ||
+            !empty($parts['user']) ||
+            !empty($parts['pass'])
+        ) {
+            return false;
+        }
+
+        $host = strtolower((string) $parts['host']);
+        foreach ($this->getAllowedGatewayDomains() as $allowedDomain) {
+            if ($host === $allowedDomain || str_ends_with($host, '.' . $allowedDomain)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
     public function getConfig($config_path)
     {
         return $this->scopeConfig->getValue(
@@ -47,7 +141,8 @@ class Data extends AbstractHelper
                 $encryptedData = $this->encrypt_data_with_rsa(json_encode($data), $rsa_pk_culqi);
                 return $encryptedData;
             }
-        } catch(\Throwable $e) {
+        } catch (\Throwable $e) {
+            $this->culqiLogger->error('Helper', 'Error generating RSA token', ['error' => $e->getMessage()]);
             return '';
         }
     }
@@ -61,17 +156,14 @@ class Data extends AbstractHelper
     
             $encrypted = '';
             $result = openssl_public_encrypt($jsonData, $encrypted, $publicKey, OPENSSL_PKCS1_OAEP_PADDING);
-            
-            if (PHP_VERSION_ID < 80000) {
-                openssl_free_key($publicKey);
-            }
-    
+
             if ($result === false) {
                 throw new \Exception("Encryption failed: " . openssl_error_string());
             }
     
             return base64_encode($encrypted);
         } catch (\Throwable $e) {
+            $this->culqiLogger->error('Helper', 'RSA encryption failed', ['error' => $e->getMessage()]);
             return null;
         }
     }
@@ -122,7 +214,7 @@ class Data extends AbstractHelper
      */
     public function verify_jwt_token($token)
     {
-        if (empty($token)) {
+        if (!is_string($token) || trim($token) === '') {
             $this->logTokenVerification('Token vacío.');
             return false;
         }
@@ -137,37 +229,38 @@ class Data extends AbstractHelper
 
             // Decrypt the token
             $decryptedData = $this->decrypt_data_with_rsa($token, $rsa_sk_plugin);
-            $this->logTokenVerification('Token desencriptado.', ['decrypted data' => $decryptedData]);
-            
             if (!$decryptedData) {
                 $this->logTokenVerification('No se pudo desencriptar el token.');
                 return false;
             }
 
             $data = json_decode($decryptedData, true);
-            $this->logTokenVerification('Data.', ['payload data' => $data]);
+            if (json_last_error() !== JSON_ERROR_NONE || !is_array($data)) {
+                $this->logTokenVerification('Token con formato JSON inválido.');
+                return false;
+            }
 
             if (isset($data['pk'])) {
                 $data['pk'] = (string) $data['pk'];
             } elseif (isset($data['data'])) {
                 $data['pk'] = (string) $data['data'];
-                $this->logTokenVerification('Token con campo legacy "data".', ['payload' => $data]);
+                $this->logTokenVerification('Token con campo legacy "data".');
             }
 
-            if (!isset($data['exp']) || empty($data['pk'])) {
-                $this->logTokenVerification('Token sin campos requeridos.', ['payload' => $data]);
+            if (!isset($data['exp']) || !is_numeric($data['exp']) || empty($data['pk'])) {
+                $this->logTokenVerification('Token sin campos requeridos.');
                 return false;
             }
 
             // Check if token has expired
-            if (time() > $data['exp']) {
-                $this->logTokenVerification('Token expirado.', ['exp' => $data['exp']]);
+            if (time() > (int) $data['exp']) {
+                $this->logTokenVerification('Token expirado.');
                 return false;
             }
 
-            // Verify public key matches
-            $public_key = $this->get_public_key();
-            if ($data['pk'] !== $public_key) {
+            // Verify public key matches using constant-time comparison
+            $public_key = (string) $this->get_public_key();
+            if ($public_key === '' || !hash_equals($public_key, $data['pk'])) {
                 $this->logTokenVerification('Public key no coincide.');
                 return false;
             }
@@ -214,7 +307,7 @@ class Data extends AbstractHelper
      */
     private function logTokenVerification(string $message, array $context = []): void
     {
-        $this->_logger->info('[Culqi] verify_jwt_token: ' . $message, $context);
+        $this->culqiLogger->info('TokenVerification', $message, $context);
     }
 
     /**
@@ -227,7 +320,10 @@ class Data extends AbstractHelper
     private function decrypt_data_with_rsa($encryptedData, $privateKeyString)
     {
         try {
-            $encryptedData = base64_decode($encryptedData);
+            $encryptedData = base64_decode((string) $encryptedData, true);
+            if ($encryptedData === false) {
+                throw new \Exception('Invalid base64 token payload');
+            }
             
             $privateKey = openssl_pkey_get_private($privateKeyString);
             if ($privateKey === false) {
@@ -236,10 +332,6 @@ class Data extends AbstractHelper
 
             $decrypted = '';
             $result = openssl_private_decrypt($encryptedData, $decrypted, $privateKey, OPENSSL_PKCS1_OAEP_PADDING);
-            
-            if (PHP_VERSION_ID < 80000) {
-                openssl_free_key($privateKey);
-            }
 
             if ($result === false) {
                 throw new \Exception("Decryption failed: " . openssl_error_string());
@@ -247,6 +339,7 @@ class Data extends AbstractHelper
 
             return $decrypted;
         } catch (\Throwable $e) {
+            $this->culqiLogger->error('Helper', 'RSA decryption failed', ['error' => $e->getMessage()]);
             return null;
         }
     }

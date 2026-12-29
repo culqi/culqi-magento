@@ -11,7 +11,7 @@ $order = $block->getOrder();
                     sprintf(
                         '<a href="%s" class="order-number"><strong>%s</strong></a>',
                         $block->escapeUrl($block->getViewOrderUrl()),
-                        $order->getIncrementId()
+                        $block->escapeHtml($order->getIncrementId())
                     )
                 ),
                 ['a', 'strong']

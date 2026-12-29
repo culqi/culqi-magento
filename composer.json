@@ -3,6 +3,12 @@
     "description": "Pasarela de Pagos Culqi",
     "type": "magento2-module",
     "version": "4.1.0",
+    "require": {
+        "php": ">=8.0",
+        "ext-curl": "*",
+        "ext-json": "*",
+        "ext-openssl": "*"
+    },
     "autoload": {
         "files": [ "registration.php" ],
         "psr-4": {
