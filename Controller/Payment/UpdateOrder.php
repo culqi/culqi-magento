@@ -13,15 +13,27 @@ use Magento\Sales\Api\OrderRepositoryInterface;
 use Magento\Sales\Model\Order;
 use Magento\Sales\Model\Order\Payment\Transaction\BuilderInterface;
 use Culqi\Pago\Helper\Data;
+use Culqi\Pago\Model\Logger;
 use Psr\Log\LoggerInterface;
 
 class UpdateOrder extends Action implements CsrfAwareActionInterface
 {
+    private const VALID_STATUSES = [
+        'pending',
+        'processing',
+        'completed',
+        'refunded',
+        'cancelled',
+        'on-hold',
+        'failed',
+    ];
+
     protected $jsonSerializer;
     protected $orderRepository;
     protected $resultJsonFactory;
     protected $helper;
     protected $logger;
+    protected Logger $culqiLogger;
     protected $transactionBuilder;
 
     public function __construct(
@@ -39,6 +51,7 @@ class UpdateOrder extends Action implements CsrfAwareActionInterface
         $this->resultJsonFactory = $resultJsonFactory;
         $this->helper = $helper;
         $this->logger = $logger;
+        $this->culqiLogger = $helper->getLogger();
         $this->transactionBuilder = $transactionBuilder;
     }
 
@@ -64,67 +77,147 @@ class UpdateOrder extends Action implements CsrfAwareActionInterface
         $resultJson = $this->resultJsonFactory->create();
 
         try {
-            // Get Authorization header
-            $authorization = $this->getRequest()->getHeader('Authorization');
-            
-            if (!$authorization) {
-                $this->logger->error('Culqi Update Order: Missing Authorization header');
+            if (!$this->getRequest()->isPost()) {
                 return $resultJson->setData([
                     'success' => false,
-                    'message' => 'Missing Authorization header'
-                ])->setHttpResponseCode(401);
+                    'message' => 'Method not allowed'
+                ])->setHttpResponseCode(405);
             }
 
-            // Extract token from "Bearer {token}"
-            $authParts = explode(' ', $authorization);
-            if (count($authParts) !== 2 || $authParts[0] !== 'Bearer') {
-                $this->logger->error('Culqi Update Order: Invalid Authorization format');
+            // Extract Bearer token from Authorization header (with Apache/FastCGI fallbacks)
+            $token = $this->extractBearerToken();
+            if ($token === null) {
+                $this->culqiLogger->warning('Webhook', 'Missing or malformed Authorization header');
                 return $resultJson->setData([
                     'success' => false,
-                    'message' => 'Invalid Authorization format'
+                    'message' => 'Missing or invalid Authorization header'
                 ])->setHttpResponseCode(401);
             }
-
-            $token = $authParts[1];
 
             // Verify JWT token
             $isVerified = $this->helper->verify_jwt_token($token);
             if (!$isVerified) {
-                $this->logger->error('Culqi Update Order: Invalid or expired token');
+                $this->culqiLogger->warning('Webhook', 'Invalid or expired token');
                 return $resultJson->setData([
                     'success' => false,
                     'message' => 'Invalid or expired token'
                 ])->setHttpResponseCode(401);
             }
 
-            // Get and parse request body
-            $requestBody = $this->getRequest()->getContent();
-            $data = $this->jsonSerializer->unserialize($requestBody);
+            // Get and parse request body safely
+            $requestBody = (string) $this->getRequest()->getContent();
+            $data = json_decode($requestBody, true);
+            if (!is_array($data)) {
+                $this->culqiLogger->warning('Webhook', 'Invalid JSON payload');
+                return $resultJson->setData([
+                    'success' => false,
+                    'message' => 'Invalid JSON payload'
+                ])->setHttpResponseCode(400);
+            }
+
+            $this->culqiLogger->debug('Webhook', 'Processing webhook payload', $data);
 
             // Validate required fields
-            if (!isset($data['orderId']) || !isset($data['status']) || !isset($data['transactionId'])) {
-                $this->logger->error('Culqi Update Order: Missing required fields');
+            if (
+                !isset($data['orderId']) || !is_scalar($data['orderId']) ||
+                !isset($data['status']) || !is_scalar($data['status']) ||
+                !isset($data['transactionId']) || !is_scalar($data['transactionId'])
+            ) {
+                $this->culqiLogger->warning('Webhook', 'Missing required fields');
                 return $resultJson->setData([
                     'success' => false,
                     'message' => 'Missing required fields: orderId, status, transactionId'
                 ])->setHttpResponseCode(400);
             }
 
-            $orderId = $data['orderId'];
-            $status = $data['status'];
-            $transactionId = $data['transactionId'];
-            
-            $this->logger->info('Culqi Update Order: Received status = ' . $status . ' for order ' . $orderId);
+            $orderId = substr(trim((string) $data['orderId']), 0, 254);
+            $status = substr(trim((string) $data['status']), 0, 64);
+            $transactionId = substr(trim((string) $data['transactionId']), 0, 254);
+
+            if ($orderId === '' || $transactionId === '' || !in_array($status, self::VALID_STATUSES, true)) {
+                $this->culqiLogger->warning('Webhook', 'Invalid webhook field values', [
+                    'order_id' => $orderId,
+                    'status' => $status
+                ]);
+                return $resultJson->setData([
+                    'success' => false,
+                    'message' => 'Invalid orderId, status, or transactionId'
+                ])->setHttpResponseCode(400);
+            }
+
+            $this->culqiLogger->info('Webhook', 'Webhook received for order', [
+                'order_id' => $orderId,
+                'status' => $status
+            ]);
 
             // Load the order
             $order = $this->loadOrderByIncrementId($orderId);
 
             if (!$order || !$order->getId()) {
-                $this->logger->error('Culqi Update Order: Order not found - ' . $orderId);
+                $this->culqiLogger->warning('Webhook', 'Order not found', ['order_id' => $orderId]);
                 return $resultJson->setData([
                     'success' => false,
                     'message' => 'Order not found'
                 ])->setHttpResponseCode(404);
+            }
+
+            // Ensure the order belongs to Culqi payment method
+            $payment = $order->getPayment();
+            if (!$payment || $payment->getMethod() !== 'culqi') {
+                $this->culqiLogger->warning('Webhook', 'Rejected: order does not use Culqi payment method', [
+                    'order_id' => $orderId,
+                    'payment_method' => $payment ? $payment->getMethod() : 'none'
+                ]);
+                return $resultJson->setData([
+                    'success' => false,
+                    'message' => 'Error on update order status'
+                ])->setHttpResponseCode(400);
+            }
+
+            $currentState = (string) $order->getState();
+
+            // Prevent regressive state transitions from out-of-order / late webhooks (return 200 to prevent retry storms)
+            if ($currentState === Order::STATE_CLOSED && $status !== 'refunded') {
+                $this->culqiLogger->warning('Webhook', 'Ignoring transition from closed/refunded order', [
+                    'order_id' => $orderId,
+                    'current_state' => $currentState,
+                    'requested_status' => $status
+                ]);
+                return $resultJson->setData([
+                    'success' => true,
+                    'message' => 'Order status transition ignored'
+                ])->setHttpResponseCode(200);
+            }
+
+            if (
+                in_array($currentState, [Order::STATE_PROCESSING, Order::STATE_COMPLETE], true) &&
+                in_array($status, ['pending', 'on-hold', 'failed'], true)
+            ) {
+                $this->culqiLogger->warning('Webhook', 'Ignoring downgrade transition for paid order', [
+                    'order_id' => $orderId,
+                    'current_state' => $currentState,
+                    'requested_status' => $status
+                ]);
+                return $resultJson->setData([
+                    'success' => true,
+                    'message' => 'Order status transition ignored'
+                ])->setHttpResponseCode(200);
+            }
+
+            // Idempotency: avoid reprocessing the same confirmed transaction
+            if (
+                in_array($status, ['processing', 'completed'], true) &&
+                in_array($currentState, [Order::STATE_PROCESSING, Order::STATE_COMPLETE], true) &&
+                (string) $payment->getLastTransId() === $transactionId
+            ) {
+                $this->culqiLogger->info('Webhook', 'Order already processed with same transactionId, skipping', [
+                    'order_id' => $orderId,
+                    'transaction_id' => $transactionId
+                ]);
+                return $resultJson->setData([
+                    'success' => true,
+                    'message' => 'Order already processed'
+                ])->setHttpResponseCode(200);
             }
 
             // Determine payment type (order or charge)
@@ -137,7 +230,10 @@ class UpdateOrder extends Action implements CsrfAwareActionInterface
                 $this->processOrderPayment($order, $status, $transactionId, $data);
             }
 
-            $this->logger->info('Culqi Update Order: Successfully updated order ' . $orderId . ' to status ' . $status);
+            $this->culqiLogger->info('Webhook', 'Successfully updated order', [
+                'order_id' => $orderId,
+                'status' => $status
+            ]);
 
             return $resultJson->setData([
                 'success' => true,
@@ -145,10 +241,12 @@ class UpdateOrder extends Action implements CsrfAwareActionInterface
             ])->setHttpResponseCode(200);
 
         } catch (\Throwable $e) {
-            $this->logger->error('Culqi Update Order Error: ' . $e->getMessage());
+            $this->culqiLogger->error('Webhook', 'Error updating order status', [
+                'error' => $e->getMessage()
+            ]);
             return $resultJson->setData([
                 'success' => false,
-                'message' => 'Error on update order status: ' . $e->getMessage()
+                'message' => 'Error on update order status'
             ])->setHttpResponseCode(400);
         }
     }
@@ -189,9 +287,9 @@ class UpdateOrder extends Action implements CsrfAwareActionInterface
                 "Transaction Id: " . $transactionId;
             $order->addCommentToStatusHistory($comment);
         } else {
-            $cardNumber = isset($data['cardNumber']) ? $data['cardNumber'] : '';
-            $cardBrand = isset($data['cardBrand']) ? $data['cardBrand'] : '';
-            $referenceCode = isset($data['referenceCode']) ? $data['referenceCode'] : '';
+            $cardNumber = $this->sanitizeOptionalField($data, 'cardNumber');
+            $cardBrand = $this->sanitizeOptionalField($data, 'cardBrand');
+            $referenceCode = $this->sanitizeOptionalField($data, 'referenceCode');
 
             // Reduce stock levels
             $this->reduceStockLevels($order);
@@ -232,8 +330,8 @@ class UpdateOrder extends Action implements CsrfAwareActionInterface
         $magentoStatus = $this->mapStatusToMagentoState($status);
 
         if ($status === "pending") {
-            $cip = isset($data['cip']) ? $data['cip'] : '';
-            $orderNumber = isset($data['orderNumber']) ? $data['orderNumber'] : '';
+            $cip = $this->sanitizeOptionalField($data, 'cip');
+            $orderNumber = $this->sanitizeOptionalField($data, 'orderNumber');
 
             $comment = "Culqi Order Created:\n" .
                 "Id: " . $transactionId . "\n" .
@@ -274,10 +372,15 @@ class UpdateOrder extends Action implements CsrfAwareActionInterface
             'completed' => ['state' => Order::STATE_PROCESSING, 'status' => Order::STATE_PROCESSING],
             'refunded' => ['state' => Order::STATE_CLOSED, 'status' => 'closed'],
             'cancelled' => ['state' => Order::STATE_CANCELED, 'status' => Order::STATE_CANCELED],
+            'failed' => ['state' => Order::STATE_CANCELED, 'status' => Order::STATE_CANCELED],
             'on-hold' => ['state' => Order::STATE_HOLDED, 'status' => Order::STATE_HOLDED],
         ];
 
-        return isset($statusMap[$status]) ? $statusMap[$status] : ['state' => Order::STATE_PROCESSING, 'status' => Order::STATE_PROCESSING];
+        if (!isset($statusMap[$status])) {
+            throw new \InvalidArgumentException('Invalid order status.');
+        }
+
+        return $statusMap[$status];
     }
 
     /**
@@ -298,20 +401,25 @@ class UpdateOrder extends Action implements CsrfAwareActionInterface
             
             // Add additional transaction information
             $additionalInfo = [];
-            if (isset($data['cardBrand'])) {
-                $additionalInfo['card_brand'] = $data['cardBrand'];
+            $cardBrand = $this->sanitizeOptionalField($data, 'cardBrand');
+            if ($cardBrand !== '') {
+                $additionalInfo['card_brand'] = $cardBrand;
             }
-            if (isset($data['cardNumber'])) {
-                $additionalInfo['card_number'] = $data['cardNumber'];
+            $cardNumber = $this->sanitizeOptionalField($data, 'cardNumber');
+            if ($cardNumber !== '') {
+                $additionalInfo['card_number'] = $cardNumber;
             }
-            if (isset($data['referenceCode'])) {
-                $additionalInfo['reference_code'] = $data['referenceCode'];
+            $referenceCode = $this->sanitizeOptionalField($data, 'referenceCode');
+            if ($referenceCode !== '') {
+                $additionalInfo['reference_code'] = $referenceCode;
             }
-            if (isset($data['cip'])) {
-                $additionalInfo['cip'] = $data['cip'];
+            $cip = $this->sanitizeOptionalField($data, 'cip');
+            if ($cip !== '') {
+                $additionalInfo['cip'] = $cip;
             }
-            if (isset($data['orderNumber'])) {
-                $additionalInfo['order_number'] = $data['orderNumber'];
+            $orderNumber = $this->sanitizeOptionalField($data, 'orderNumber');
+            if ($orderNumber !== '') {
+                $additionalInfo['order_number'] = $orderNumber;
             }
             
             if (!empty($additionalInfo)) {
@@ -370,5 +478,32 @@ class UpdateOrder extends Action implements CsrfAwareActionInterface
         } catch (\Throwable $e) {
             $this->logger->error('Culqi Update Order: Error reducing stock levels: ' . $e->getMessage());
         }
+    }
+
+    private function extractBearerToken(): ?string
+    {
+        $authorization = $this->getRequest()->getHeader('Authorization');
+        if ((!is_string($authorization) || trim($authorization) === '') && !empty($_SERVER['HTTP_AUTHORIZATION']) && is_string($_SERVER['HTTP_AUTHORIZATION'])) {
+            $authorization = $_SERVER['HTTP_AUTHORIZATION'];
+        }
+        if ((!is_string($authorization) || trim($authorization) === '') && !empty($_SERVER['REDIRECT_HTTP_AUTHORIZATION']) && is_string($_SERVER['REDIRECT_HTTP_AUTHORIZATION'])) {
+            $authorization = $_SERVER['REDIRECT_HTTP_AUTHORIZATION'];
+        }
+
+        if (!is_string($authorization) || preg_match('/^Bearer\s+(\S+)$/i', trim($authorization), $matches) !== 1) {
+            return null;
+        }
+
+        return $matches[1];
+    }
+
+    private function sanitizeOptionalField(array $data, string $key, int $maxLength = 254): string
+    {
+        if (!isset($data[$key]) || !is_scalar($data[$key])) {
+            return '';
+        }
+
+        $cleaned = trim((string) preg_replace('/[\x00-\x1F\x7F]+/', ' ', (string) $data[$key]));
+        return substr($cleaned, 0, $maxLength);
     }
 }

@@ -24,7 +24,4 @@ define( 'CHECKOUT_VERSION', 'custom_checkout');
 define( 'CULQI_3DS', 'culqi_3ds');
 define( 'EXPIRATION_TIME' , 15 );
 
-define('USERNAME_WEBHOOK', bin2hex(random_bytes(5)));
-define('PASSWORD_WEBHOOK', bin2hex(random_bytes(10)));
-
 ComponentRegistrar::register(ComponentRegistrar::MODULE, 'Culqi_Pago', __DIR__);
